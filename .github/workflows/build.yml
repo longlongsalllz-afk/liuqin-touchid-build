@@ -1,0 +1,274 @@
+name: Build liuqin macOS 27.3 v0.4.12 (Touch ID)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Installer version (three dot-separated numbers)
+        type: string
+        default: "0.4.12"
+      source_ref:
+        description: Dimerry/UniXNU-liuqin ref to build (includes c1302ca FPC1264 Touch ID)
+        type: string
+        default: "c1302ca1f399fa03f24674a42c1e65d635a604ac"
+      include_8gb:
+        description: Also include 8 GB RAM variant (unneeded for 12 GB Pad 6 Pro; doubles pack time)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-installer:
+    runs-on: macos-26
+    timeout-minutes: 240
+    env:
+      LIUQIN_VERSION: ${{ inputs.version }}
+      UNIXNU_IPSW_JOBS: 16
+      UNIXNU_PAGE_SIZE: 16384
+    steps:
+      - name: Select Xcode 26 and free disk space on macos-26 runner
+        run: |
+          df -h /
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode found" >&2; exit 1; }
+          SELECTED_APP=$(dirname "$(dirname "$XCODE_DEV")")
+          echo "Selected Xcode: $SELECTED_APP"
+          sudo xcode-select -s "$XCODE_DEV"
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          xcodebuild -version
+
+          # Reclaim maximum disk space without touching the selected Xcode or iPhoneOS.platform SDK
+          for app in /Applications/Xcode*.app; do
+            [ -d "$app" ] || continue
+            [ "$app" = "$SELECTED_APP" ] && continue
+            echo "Removing unused Xcode bundle: $app"
+            sudo rm -rf "$app" || true
+          done
+          xcrun simctl delete all 2>/dev/null || true
+          sudo xcrun simctl runtime delete all 2>/dev/null || true
+          sudo rm -rf /Users/runner/Library/Android /usr/local/share/dotnet /Library/Frameworks/Mono.framework \
+            /Library/Java/JavaVirtualMachines/temurin-8* /Users/runner/hostedtoolcache 2>/dev/null || true
+          # Disable Spotlight indexing so mds does not hold mounted APFS seed images during hdiutil detach
+          sudo mdutil -a -i off 2>/dev/null || true
+          df -h /
+
+      - name: Checkout Dimerry/UniXNU-liuqin (with FPC1264 Touch ID)
+        run: |
+          mkdir -p mipad
+          git clone https://github.com/Dimerry/UniXNU-liuqin.git mipad/source
+          git -C mipad/source checkout "${{ inputs.source_ref }}"
+          git -C mipad/source log -1 --oneline
+
+      - name: Smoke-test Touch ID daemon build (sheng-biometricd) early
+        working-directory: mipad/source
+        run: |
+          python3 scripts/build-fingerprint-app.py /tmp/fp-smoke-test
+          ls -lh /tmp/fp-smoke-test
+          cat /tmp/fp-smoke-test/SHA256SUMS
+          rm -rf /tmp/fp-smoke-test
+
+      - name: Download v0.4.11 installer.img as Linux shell base
+        run: |
+          mkdir -p mipad/base-linux
+          curl -fSL --retry 3 \
+            "https://github.com/Dimerry/UniXNU-liuqin/releases/download/0.4.11/installer.img" \
+            -o mipad/base-linux/v0.4.11-installer.img
+          shasum -a 256 mipad/base-linux/v0.4.11-installer.img
+
+      - name: Build tools, sources, and IPSW images
+        working-directory: mipad/source
+        run: |
+          bash scripts/build-mac.sh tools
+          # Clean tool download tarballs and conda pkg cache (~3 GB reclaimed)
+          rm -rf ../tools/downloads ../tools/mamba/pkgs
+          # Wrap hdiutil detach with retry on macOS EBUSY (exit code 16) during 60x seed-data-grow cycles
+          cat <<'EOF' > ../tools/bin/hdiutil
+          #!/bin/sh
+          if [ "${1:-}" = "detach" ]; then
+            rc=0
+            for _ in 1 2 3 4 5 6 7 8 9 10; do
+              /usr/bin/hdiutil "$@" && exit 0
+              rc=$?
+              sleep 1
+            done
+            exit "$rc"
+          fi
+          exec /usr/bin/hdiutil "$@"
+          EOF
+          chmod +x ../tools/bin/hdiutil
+          bash scripts/build-mac.sh sources
+          bash scripts/build-mac.sh images
+          df -h /
+
+      - name: Extract verified vpu20_4v.mbn VPU firmware from official v0.4.11 installer.img
+        working-directory: mipad/source
+        run: |
+          export PATH="$PWD/../tools/bin:$PWD/../tools/env/bin:$PWD/../tools/mtools/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+          python3 - <<'PY'
+          import hashlib, struct, subprocess, sys, tempfile, zlib
+          from pathlib import Path
+
+          sys.path[:0] = ['scripts', 'installer/tablet']
+          import start_image, payload
+
+          TARGET_SHA = '3567fd4522323b132ae4dd0f94a34782b2bc6a8c5c5fb51edfdbe364450fc118'
+          IMG = Path('../base-linux/v0.4.11-installer.img')
+          KC = Path('../UniXNU/out/ipsw/26C5035r/kernelcache.decompressed')
+          DST = Path('.cache/firmware/qcom/sm8475/liuqin/vpu20_4v.mbn')
+
+          def archived(data):
+              found, entries, at = [], {}, 0
+              while data[at:at + 6] == b'070701':
+                  fields = [int(data[at + 6 + 8 * i:at + 14 + 8 * i], 16) for i in range(13)]
+                  name = data[at + 110:at + 110 + fields[11] - 1].decode()
+                  body = at + 110 + fields[11]
+                  body += -body % 4
+                  at = body + fields[6]
+                  at += -at % 4
+                  if name == 'TRAILER!!!':
+                      found.append(entries)
+                      entries = {}
+                  else:
+                      entries[name] = (fields[1], data[body:body + fields[6]])
+              return found
+
+          _, _, both, _, _ = start_image.boot_parts(IMG.read_bytes())
+          cpios = archived(subprocess.run(['zstd', '-dcq'], input=both, capture_output=True, check=True).stdout)
+          payload_zst = cpios[1]['pack/payload.zst'][1]
+          with tempfile.TemporaryDirectory() as td:
+              zst_path = Path(td, 'payload.zst')
+              vol_path = Path(td, 'payload.img')
+              zst_path.write_bytes(payload_zst)
+              subprocess.run(['zstd', '-d', '-q', '--long=31', f'--patch-from={KC}', str(zst_path), '-o', str(vol_path)], check=True)
+              fat = payload.Fat(vol_path.read_bytes())
+              addon = fat.read('EFI/UniXNU/Payloads/kernel.macho.gpuaddon')
+          assert addon[:8] == b'NGPUADD2', f'unexpected addon header: {addon[:8]!r}'
+          count = struct.unpack_from('<I', addon, 8)[0]
+          at = 24
+          extracted = None
+          for _ in range(count):
+              n, mode, size, packed = struct.unpack_from('<IIQQ', addon, at)
+              at += 24
+              name = addon[at:at + n - 1].decode()
+              at += (n + 7) & ~7
+              raw = zlib.decompress(addon[at:at + packed])
+              at += (packed + 7) & ~7
+              if name.startswith('firmware/'):
+                  print(f'found in 0.4.11 addon: {name} ({len(raw)} bytes, sha256={hashlib.sha256(raw).hexdigest()})')
+              if name.endswith('vpu20_4v.mbn'):
+                  extracted = raw
+          if extracted is None:
+              raise SystemExit('vpu20_4v.mbn not found in 0.4.11 addon')
+          got = hashlib.sha256(extracted).hexdigest()
+          if got != TARGET_SHA:
+              raise SystemExit(f'vpu20_4v.mbn SHA-256 mismatch: got {got}, expected {TARGET_SHA}')
+          DST.parent.mkdir(parents=True, exist_ok=True)
+          DST.write_bytes(extracted)
+          print(f'OK: staged {DST} ({len(extracted)} bytes, sha256={got})')
+          PY
+
+      - name: Restore cached TurnipMetal graphics driver (if available)
+        id: cache-turnip
+        uses: actions/cache@v4
+        with:
+          path: mipad/turnip-metal/work/TurnipMetal.bundle
+          key: turnip-metal-v1-${{ inputs.source_ref }}
+
+      - name: Build TurnipMetal graphics driver
+        if: steps.cache-turnip.outputs.cache-hit != 'true'
+        working-directory: mipad/source
+        run: |
+          bash scripts/build-mac.sh driver
+          df -h /
+
+      - name: Prepare VerifiedRoot hash tables and build userdata manifest (12 GB)
+        working-directory: mipad/source
+        run: |
+          export PATH="$PWD/../tools/bin:$PWD/../tools/env/bin:$PWD/../tools/cargo/bin:$PWD/../tools/mtools/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+          export UNIXNU_ROOT="$PWD/../UniXNU"
+          export UNIXNU_UEFI="$PWD/../uefi-sheng"
+          export UNIXNU_DEVICE="$PWD"
+          export UNIXNU_KERNELCACHE="$PWD/../UniXNU/out/ipsw/26C5035r/kernelcache.decompressed"
+          export LIUQIN_RAM_GB=12
+          # 1) Generate verified-root-{OS,SystemOS,App}/hashes.bin + policies required by build-userdata-macos.py
+          python3 scripts/prepare-macos-install.py --page-size 16k
+          # 2) Build userdata-root.json + userdata-root.img
+          python3 scripts/build-userdata-macos.py --page-size 16k
+          # 3) make-installer-pack.py only reads the first 4096-byte manifest block of userdata-root.img;
+          #    keep exact 4096-byte header and reclaim ~17 GB of runner SSD space before pack.
+          UD_IMG="../UniXNU/out/liuqin/macos-27.3-26C5035r/liuqin_macos/userdata/userdata-root.img"
+          dd if="$UD_IMG" of="${UD_IMG}.hdr" bs=4096 count=1 status=none
+          mv -f "${UD_IMG}.hdr" "$UD_IMG"
+          ls -lh "$UD_IMG" "../UniXNU/out/liuqin/macos-27.3-26C5035r/liuqin_macos/userdata/userdata-root.json"
+          df -h /
+
+      - name: Build Touch ID kernel, sheng-biometricd runtime, and pack (12 GB)
+        working-directory: mipad/source
+        run: |
+          bash scripts/build-mac.sh pack "$LIUQIN_VERSION"
+          # Verify Touch ID daemon was built and included in runtime addon
+          WORK="../UniXNU/out/liuqin/macos-27.3-26C5035r/liuqin_macos"
+          echo "=== Runtime outputs ==="
+          find "$WORK/runtime" -maxdepth 3 -ls 2>/dev/null || true
+          FP_FOUND=$(find "$WORK" -maxdepth 4 -name 'fingerprint-addon.bin' -o -name 'sheng-biometricd' 2>/dev/null | head -n 5 || true)
+          echo "Touch ID artifacts found:"
+          echo "$FP_FOUND"
+          [ -n "$FP_FOUND" ] || { echo "ERROR: No Touch ID runtime artifacts found!" >&2; exit 1; }
+          df -h /
+
+      - name: Optional 8 GB RAM variant
+        if: inputs.include_8gb
+        working-directory: mipad/source
+        run: |
+          LIUQIN_RAM_GB=8 bash scripts/build-mac.sh pack "$LIUQIN_VERSION"
+
+      - name: Assemble & verify standalone Touch ID installer.img (zero Apple files)
+        working-directory: mipad/source
+        run: |
+          mkdir -p ../out
+          export PATH="$PWD/../tools/bin:$PWD/../tools/env/bin:$PATH"
+          python3 scripts/build-installer.py \
+            --pack "../pack/$LIUQIN_VERSION" \
+            --linux-of ../base-linux/v0.4.11-installer.img \
+            --changes "合入 c1302ca FPC1264 侧边电源键原生 Touch ID 指纹解锁 + 0.4.11 全部功能（120Hz/视频硬解/双摄/SLPI自动亮度旋转/扩展坞/外接屏）" \
+            ../out/installer.img
+          ls -lh ../out/
+          IMG_SIZE=$(stat -f%z ../out/installer.img)
+          echo "installer.img size: $IMG_SIZE bytes (limit: 201326592)"
+          [ "$IMG_SIZE" -le 201326592 ] || { echo "ERROR: installer.img exceeds 192 MiB boot partition limit!" >&2; exit 1; }
+          shasum -a 256 ../out/installer.img
+          cat ../out/installer.json
+
+      - name: Upload installer.img + installer.json artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: liuqin-macos-${{ inputs.version }}-touchid
+          path: |
+            mipad/out/installer.img
+            mipad/out/installer.json
+          retention-days: 7
+
+      - name: Print failure logs inline
+        if: failure()
+        run: |
+          df -h /
+          for f in $(find mipad/UniXNU/out/liuqin mipad -maxdepth 4 -name '*.log' -type f 2>/dev/null | sort); do
+            if grep -qiE "error:|undefined symbols|failed|traceback|exception" "$f" 2>/dev/null; then
+              echo "=== $f (tail) ==="
+              tail -n 40 "$f"
+            fi
+          done
