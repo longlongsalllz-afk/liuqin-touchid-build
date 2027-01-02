@@ -1,0 +1,28 @@
+diff --git a/package/LegacyDisplayProbe.cpp b/package/LegacyDisplayProbe.cpp
+index f056169..2c032ef 100644
+--- a/package/LegacyDisplayProbe.cpp
++++ b/package/LegacyDisplayProbe.cpp
+@@ -799,11 +799,19 @@ void native_legacy_display_late_probe(void) {
+         if(nub && memory && ranges && parent && nub->init()) {
+             ranges->setObject(memory);nub->setDeviceMemory(ranges);nub->setName("NativeGOPFramebuffer");
+ #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+-            // macOS: the panel's density (12.4 inch, 3048 x 2032: 294 dots per inch), which the framebuffer reports as its dot pitch
+-            // and turns into the display's physical size. Without one WindowServer saw a 0 x 0 inch panel and made the unscaled
+-            // 3048 x 2032 mode the default (macOS run40); with it the default is the 2x mode, 1524 x 1016 points.
++            // macOS: report the panel's density so WindowServer derives a stable physical size and keeps
++            // offering 2x HiDPI modes. The 12.4-inch panel is 2880 x 1800 in landscape at 294 dots per inch.
++            // When a lower GOP scanout mode is selected, scaling dot-pitch with the scanout's major axis keeps
++            // the reported physical size (and thus HiDPI eligibility) constant instead of shrinking it.
++            // `offline-legacy-dot-pitch` permits future density tweaks from board.toml without rebuilding.
+             {
+-                const uint32_t dotsPerInch=294;
++                uint32_t dotsPerInch=0;
++                PE_parse_boot_argn("offline-legacy-dot-pitch",&dotsPerInch,sizeof(dotsPerInch));
++                if(dotsPerInch<72 || dotsPerInch>1000) {
++                    const uint32_t major=video.v_width>video.v_height?video.v_width:video.v_height;
++                    dotsPerInch=(uint32_t)(((uint64_t)major*294u+1440u)/2880u);
++                }
++                if(dotsPerInch<72)dotsPerInch=72;
+                 if(OSData *pitch=OSData::withBytes(&dotsPerInch,sizeof(dotsPerInch))){nub->setProperty("dot-pitch",pitch);pitch->release();}
+             }
+ #endif

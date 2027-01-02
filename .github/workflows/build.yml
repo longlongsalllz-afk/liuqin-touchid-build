@@ -1,4 +1,4 @@
-name: Build liuqin macOS 27.3 v0.5.27 (Touch ID + CoreLocation GPS)
+name: Build liuqin macOS 27.3 v0.5.29 (Touch ID + HiDPI fix)
 
 on:
   push:
@@ -8,11 +8,11 @@ on:
       version:
         description: Installer version (three dot-separated numbers)
         type: string
-        default: "0.5.27"
+        default: "0.5.29"
       source_ref:
-        description: Dimerry/UniXNU-liuqin ref to build (0.5.27 = upstream 0.5.26 + FPC1264 Touch ID)
+        description: Dimerry/UniXNU-liuqin ref to build (0.5.29 = Wi-Fi location + SLPI sensors + Touch ID)
         type: string
-        default: "a1c64ab2ded51aba3cab59084b3fe5b61701da86"
+        default: "70a2a681c037ead1dd9799c57415874082efdf19"
       include_8gb:
         description: Also include 8 GB RAM variant (unneeded for 12 GB Pad 6 Pro; doubles pack time)
         type: boolean
@@ -73,20 +73,11 @@ jobs:
           git -C mipad/source checkout "${{ inputs.source_ref }}"
           git -C mipad/source log -1 --oneline
 
-      - name: Apply CoreLocation / GPS fix (issue #53: Ath12kWifi #28/#31 + event 15)
+      - name: Apply HiDPI dynamic dot-pitch fix (parameterized via offline-legacy-dot-pitch)
         working-directory: mipad/source
         run: |
-          git apply ../../patches/wifi-net-gps-dimerry.patch
-          python3 - <<'PYEOF'
-          p = 'scripts/liuqin_wifi_sources.py'
-          old = 'aa9a1b024ffb5ca782fda6a4f43c23e32f5383af'
-          new = '247804bdb864f8ac7c7f3f105ed00954ebaae171'
-          s = open(p, encoding='utf-8').read()
-          assert s.count(old) == 1, 'Ath12kWifi pin not found'
-          open(p, 'w', encoding='utf-8').write(s.replace(old, new))
-          PYEOF
-          grep -n '247804bd' scripts/liuqin_wifi_sources.py
-          grep -n 'kEvScanCacheUpdated' package/WifiNet.cpp
+          git apply ../../patches/hidpi-dynamic-dot-pitch.patch
+          grep -n 'offline-legacy-dot-pitch' package/LegacyDisplayProbe.cpp
 
       - name: Smoke-test Touch ID daemon build (sheng-biometricd) early
         working-directory: mipad/source
@@ -259,7 +250,7 @@ jobs:
           python3 scripts/build-installer.py \
             --pack "../pack/$LIUQIN_VERSION" \
             --linux-of ../base-linux/v0.4.11-installer.img \
-            --changes "0.5.27 源码构建：上游 0.5.26（USB 3.0/60-120-144Hz/硬件编解码/天气修复）+ FPC1264 指纹解锁 + SLPI 自动旋转亮度 + 手写笔2代 + 相机CDAF/ISP调优 + 定位修复（Ath12kWifi #28/#31 + APPLE80211 event 15）" \
+            --changes "0.5.29 源码构建：Wi-Fi 定位修复 + SLPI 传感器种子 + 触控旋转恢复 + 自动亮度校准 + FPC1264 指纹解锁 + 相机调优；另修复低分辨率下 HiDPI 不生效（dot-pitch 按扫描分辨率动态计算并支持 offline-legacy-dot-pitch 参数）" \
             ../out/installer.img
           ls -lh ../out/
           IMG_SIZE=$(stat -f%z ../out/installer.img)
@@ -271,7 +262,7 @@ jobs:
       - name: Upload installer.img + installer.json artifact
         uses: actions/upload-artifact@v4
         with:
-          name: liuqin-macos-${{ inputs.version }}-touchid-gps
+          name: liuqin-macos-${{ inputs.version }}-touchid-hidpi
           path: |
             mipad/out/installer.img
             mipad/out/installer.json
